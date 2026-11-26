@@ -16,15 +16,18 @@ import org.slf4j.LoggerFactory;
 /**
  * Decides which of the game's pipelines LOD terrain is drawn with.
  *
- * <p>Normally that is the chunk terrain pipelines. Shader mods, however, only re-shade the chunk
- * terrain that the chunk renderer itself draws; what they do support for everything else is the
- * game's "block" pipelines (the ones pistons and falling blocks use), which carry a plain
- * model offset. So while a shader pack is active, LOD terrain goes through those instead and is
+ * <p>Normally that is the chunk terrain pipelines. Iris, however, only re-shades the chunk
+ * terrain that the chunk renderer itself draws; what it does support for everything else is the
+ * game's "block" pipelines (the ones pistons and falling blocks use), which carry a plain model
+ * offset. So while an Iris shader pack is active, LOD terrain goes through those instead and is
  * shaded by the pack's terrain program like any other block geometry.
+ *
+ * <p>Vitrail is deliberately not treated this way: with a pack loaded it expects its own vertex
+ * layout on the block pipelines, so LOD terrain stays on the terrain pipelines there and is
+ * drawn with the game's own shading.
  */
 public final class ShaderCompat {
     private static final Logger LOGGER = LoggerFactory.getLogger("Longview");
-    private static final boolean VITRAIL = FabricLoader.getInstance().isModLoaded("vitrail");
     private static final Object IRIS_API;
     private static final MethodHandle IRIS_PACK_IN_USE;
     /**
@@ -83,9 +86,6 @@ public final class ShaderCompat {
     }
 
     public static boolean shaderPackActive() {
-        if (VITRAIL) {
-            return true; // Vitrail exposes no query; it re-shades the block pipelines either way.
-        }
         if (IRIS_PACK_IN_USE == null) {
             return false;
         }

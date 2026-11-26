@@ -247,6 +247,6 @@ public class LongviewGameTest implements FabricClientGameTest {
     }
 
     private static void log(ClientGameTestContext context, String when) {
-        context.runOnClient(mc -> LOGGER.info("[{}] {}", when, LongviewClient.get().renderer().status()));
+        context.runOnClient(mc -> LOGGER.info("[{}] {} | {}", when, LongviewClient.get().renderer().status(), LongviewClient.get().captureStatus()));
     }
 }

@@ -64,6 +64,12 @@ public final class LongviewClient implements ClientModInitializer {
         return config;
     }
 
+    /** Capture statistics for the current world, or null when none is open. */
+    public String captureStatus() {
+        LodWorld w = world;
+        return w == null ? null : String.format("%d chunks captured, %.1f ms each, %d tiles stored", w.chunksIngested(), w.averageIngestMillis(), w.storedTiles());
+    }
+
     public ChunkTracker chunks() {
         return chunks;
     }
@@ -121,6 +127,7 @@ public final class LongviewClient implements ClientModInitializer {
         }
         source.sendFeedback(Component.literal("Longview " + (config.enabled ? "on" : "off") + ": " + renderer.status()));
         source.sendFeedback(Component.literal("Stored tiles " + world.storedTiles() + ", chunks captured this session " + world.chunksIngested()
+                + String.format(" (%.1f ms each)", world.averageIngestMillis())
                 + ", waiting " + (queue.size() + world.pendingChunks()) + ", distance " + config.lodDistanceChunks + " chunks, "
                 + config.pixelsPerVoxel + " px/voxel"));
         return 1;

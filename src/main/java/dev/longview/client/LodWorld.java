@@ -62,7 +62,8 @@ public final class LodWorld {
     private final AtomicInteger queuedChunks = new AtomicInteger();
     private volatile Consumer<TilePos> changeListener = pos -> { };
     private volatile boolean closed;
-    private long chunksIngested;
+    private volatile long chunksIngested;
+    private volatile long ingestNanos;
 
     public LodWorld(Path dir, int minY, int height, boolean hasSkyLight, int seaLevel) throws IOException {
         this.dir = dir;
@@ -101,6 +102,12 @@ public final class LodWorld {
 
     public long chunksIngested() {
         return chunksIngested;
+    }
+
+    /** Average time to fold one captured chunk into its tile, in milliseconds. */
+    public double averageIngestMillis() {
+        long n = chunksIngested;
+        return n == 0 ? 0 : ingestNanos / 1e6 / n;
     }
 
     /** Current contents of a tile, or null if nothing is known about it. Safe from any thread. */
@@ -142,6 +149,7 @@ public final class LodWorld {
         }
         queuedChunks.incrementAndGet();
         data.execute(() -> {
+            long start = System.nanoTime();
             try {
                 TilePos pos = new TilePos(0, snapshot.chunkX >> 2, snapshot.chunkZ >> 2);
                 VoxelTile tile = load(pos);
@@ -155,6 +163,7 @@ public final class LodWorld {
             } catch (Throwable t) {
                 LOGGER.error("Failed to capture chunk {}, {}", snapshot.chunkX, snapshot.chunkZ, t);
             } finally {
+                ingestNanos += System.nanoTime() - start;
                 queuedChunks.decrementAndGet();
             }
         });
