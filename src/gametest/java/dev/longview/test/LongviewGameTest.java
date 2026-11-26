@@ -6,6 +6,7 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave;
 import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
+import net.minecraft.world.level.ChunkPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,7 +17,7 @@ import org.slf4j.LoggerFactory;
  * directory's {@code screenshots} folder for comparison by eye.
  *
  * <p>{@code -Dlongview.test.radius=N} sets how many 192-block steps are explored in each
- * direction (default 2); {@code -Dlongview.test.oit=true} uses improved transparency.
+ * direction (default 1); {@code -Dlongview.test.oit=true} uses improved transparency.
  */
 public class LongviewGameTest implements FabricClientGameTest {
     private static final Logger LOGGER = LoggerFactory.getLogger("LongviewTest");
@@ -24,14 +25,14 @@ public class LongviewGameTest implements FabricClientGameTest {
 
     @Override
     public void runTest(ClientGameTestContext context) {
-        int radius = Integer.getInteger("longview.test.radius", 2);
+        int radius = Integer.getInteger("longview.test.radius", 1);
         boolean oit = Boolean.getBoolean("longview.test.oit");
         context.runOnClient(mc -> {
             mc.options.renderDistance().set(8);
             mc.options.fov().set(70);
-            mc.options.hideGui = true;
             mc.options.improvedTransparency().set(oit);
-            LongviewClient.get().config().enabled = true;
+            // Capturing runs regardless; drawing is switched on once the area has been explored.
+            LongviewClient.get().config().enabled = false;
             LongviewClient.get().config().lodDistanceChunks = 128;
         });
         TestWorldSave save;
@@ -44,6 +45,11 @@ public class LongviewGameTest implements FabricClientGameTest {
                 })
                 .create()) {
             save = world.getWorldSave();
+            context.runOnClient(mc -> {
+                if (!mc.gui.hud.isHidden()) {
+                    mc.gui.hud.toggle();
+                }
+            });
             world.getServer().runCommand("gamemode spectator @a");
             world.getServer().runCommand("time set noon");
             world.getServer().runCommand("gamerule advance_time false");
@@ -54,15 +60,16 @@ public class LongviewGameTest implements FabricClientGameTest {
                 for (int gx = -radius; gx <= radius; gx++) {
                     world.getServer().runCommand("tp @a " + gx * STEP + " 200 " + gz * STEP + " -45 30");
                     context.waitTicks(5);
-                    world.getConnection().waitForChunksDownload(20000);
+                    waitForChunks(context, false);
                     context.waitTicks(70);
                 }
             }
             log(context, "explored");
+            context.runOnClient(mc -> LongviewClient.get().config().enabled = true);
 
             world.getServer().runCommand("tp @a 0 200 0 -45 22");
             context.waitTicks(5);
-            world.getConnection().waitForChunksRender(false, 20000);
+            waitForChunks(context, true);
             context.waitTicks(120);
             log(context, "back at centre, rd 8");
             context.takeScreenshot("1-rd8-with-lod");
@@ -76,7 +83,7 @@ public class LongviewGameTest implements FabricClientGameTest {
                 mc.options.renderDistance().set(2);
             });
             context.waitTicks(100);
-            world.getConnection().waitForChunksRender(false, 20000);
+            waitForChunks(context, true);
             context.waitTicks(60);
             log(context, "rd 2");
             context.takeScreenshot("3-rd2-with-lod");
@@ -87,10 +94,27 @@ public class LongviewGameTest implements FabricClientGameTest {
             context.takeScreenshot("4-rd2-with-lod-zoom");
             context.runOnClient(mc -> mc.options.fov().set(70));
 
+            // Standing on the ground with a short render distance: real chunks up close, LOD
+            // taking over where they end. The two must meet without gaps or doubled terrain.
+            context.runOnClient(mc -> mc.options.renderDistance().set(4));
+            world.getServer().runCommand("execute as @a positioned 96 0 40 positioned over world_surface run tp @s ~ ~14 ~ -60 12");
+            context.waitTicks(100);
+            waitForChunks(context, true);
+            context.waitTicks(100);
+            log(context, "handoff, rd 4");
+            context.takeScreenshot("5a-rd4-handoff-with-lod");
+            context.runOnClient(mc -> LongviewClient.get().config().enabled = false);
+            context.waitTicks(10);
+            context.takeScreenshot("5b-rd4-handoff-vanilla-only");
+            context.runOnClient(mc -> {
+                LongviewClient.get().config().enabled = true;
+                mc.options.renderDistance().set(2);
+            });
+
             // Low and level: the horizon view where seams and water artefacts would show.
             world.getServer().runCommand("tp @a 0 110 0 -45 5");
             context.waitTicks(100);
-            world.getConnection().waitForChunksRender(false, 20000);
+            waitForChunks(context, true);
             context.waitTicks(60);
             log(context, "low view");
             context.takeScreenshot("5-rd2-low-view");
@@ -101,12 +125,36 @@ public class LongviewGameTest implements FabricClientGameTest {
             context.waitTicks(40);
             log(context, "2 s after rejoin");
             context.takeScreenshot("6-rejoin-after-2s");
-            world.getConnection().waitForChunksRender(false, 20000);
+            waitForChunks(context, true);
             context.waitTicks(100);
             log(context, "rejoin settled");
             context.takeScreenshot("7-rejoin-settled");
         }
-        context.runOnClient(mc -> mc.options.hideGui = false);
+    }
+
+    /**
+     * Waits until the server has sent every chunk it is going to send around the player, and
+     * optionally until the game has meshed them. (The framework's own helper expects a full
+     * square of chunks, which a server never sends after a long teleport.)
+     */
+    private static void waitForChunks(ClientGameTestContext context, boolean rendered) {
+        context.waitFor(mc -> {
+            if (mc.level == null || mc.player == null) {
+                return false;
+            }
+            int radius = mc.options.getEffectiveRenderDistance();
+            ChunkPos centre = mc.player.chunkPosition();
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dx = -radius; dx <= radius; dx++) {
+                    long ex = Math.max(0, Math.abs(dx) - 1);
+                    long ez = Math.max(0, Math.abs(dz) - 1);
+                    if (ex * ex + ez * ez < (long) radius * radius && !mc.level.getChunkSource().hasChunk(centre.x() + dx, centre.z() + dz)) {
+                        return false;
+                    }
+                }
+            }
+            return !rendered || mc.levelRenderer.hasRenderedAllSections();
+        }, 20000);
     }
 
     private static void log(ClientGameTestContext context, String when) {

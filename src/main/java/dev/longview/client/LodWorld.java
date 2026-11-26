@@ -35,7 +35,7 @@ public final class LodWorld {
     private static final Logger LOGGER = LoggerFactory.getLogger("Longview");
     private static final int CACHE_TILES = 96;
     private static final long FLUSH_INTERVAL_MS = 4000;
-    private static final long PROPAGATE_DELAY_MS = 120;
+    private static final long PROPAGATE_DELAY_MS = 250;
 
     public final Path dir;
     public final DimensionGrid grid;
@@ -56,8 +56,8 @@ public final class LodWorld {
             return size() > CACHE_TILES;
         }
     };
-    /** Parent tile key -> quadrants whose child changed. Data thread only. */
-    private final HashMap<Long, Integer> pendingParents = new HashMap<>();
+    /** Parent tile key -> rectangle of its columns {x0, z0, x1, z1} to rebuild. Data thread only. */
+    private final HashMap<Long, int[]> pendingParents = new HashMap<>();
     private final AtomicBoolean propagateScheduled = new AtomicBoolean();
     private final AtomicInteger queuedChunks = new AtomicInteger();
     private volatile Consumer<TilePos> changeListener = pos -> { };
@@ -148,7 +148,9 @@ public final class LodWorld {
                 if (tile == null) {
                     tile = VoxelTile.empty(grid.voxelHeight(0));
                 }
-                put(pos, snapshot.applyTo(tile, grid, states, biomes));
+                int x0 = (snapshot.chunkX & 3) * 16;
+                int z0 = (snapshot.chunkZ & 3) * 16;
+                put(pos, snapshot.applyTo(tile, grid, states, biomes), x0, z0, x0 + 16, z0 + 16);
                 chunksIngested++;
             } catch (Throwable t) {
                 LOGGER.error("Failed to capture chunk {}, {}", snapshot.chunkX, snapshot.chunkZ, t);
@@ -158,11 +160,18 @@ public final class LodWorld {
         });
     }
 
-    private void put(TilePos pos, VoxelTile tile) {
+    /** Publishes a new version of a tile in which the columns {@code [x0, x1) x [z0, z1)} changed. */
+    private void put(TilePos pos, VoxelTile tile, int x0, int z0, int x1, int z1) {
         dirty.put(pos.key(), tile);
         changeListener.accept(pos);
         if (pos.level() < TilePos.MAX_LEVEL) {
-            pendingParents.merge(pos.parent().key(), 1 << pos.quadrant(), (a, b) -> a | b);
+            // The same area in the parent: half the size, offset into this tile's quadrant.
+            int half = VoxelTile.SIZE / 2;
+            int ox = (pos.quadrant() & 1) * half;
+            int oz = (pos.quadrant() >> 1) * half;
+            int[] rect = {ox + (x0 >> 1), oz + (z0 >> 1), ox + ((x1 + 1) >> 1), oz + ((z1 + 1) >> 1)};
+            pendingParents.merge(pos.parent().key(), rect, (a, b) -> new int[] {
+                    Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])});
             if (!closed && propagateScheduled.compareAndSet(false, true)) {
                 // A short delay batches the many chunks that arrive together into one pass per parent.
                 data.schedule(this::propagate, PROPAGATE_DELAY_MS, TimeUnit.MILLISECONDS);
@@ -175,28 +184,33 @@ public final class LodWorld {
         propagateScheduled.set(false);
         try {
             for (int level = 1; level <= TilePos.MAX_LEVEL; level++) {
-                List<Map.Entry<Long, Integer>> batch = new ArrayList<>();
-                for (Map.Entry<Long, Integer> e : pendingParents.entrySet()) {
+                List<Map.Entry<Long, int[]>> batch = new ArrayList<>();
+                for (Map.Entry<Long, int[]> e : pendingParents.entrySet()) {
                     if (TilePos.ofKey(e.getKey()).level() == level) {
                         batch.add(Map.entry(e.getKey(), e.getValue()));
                     }
                 }
-                for (Map.Entry<Long, Integer> e : batch) {
+                for (Map.Entry<Long, int[]> e : batch) {
                     pendingParents.remove(e.getKey());
                     TilePos pos = TilePos.ofKey(e.getKey());
+                    int[] r = e.getValue();
                     VoxelTile parent = load(pos);
                     if (parent == null) {
                         parent = VoxelTile.empty(grid.voxelHeight(level));
                     }
+                    int half = VoxelTile.SIZE / 2;
                     for (int q = 0; q < 4; q++) {
-                        if ((e.getValue() & (1 << q)) != 0) {
-                            VoxelTile child = load(pos.child(q));
-                            if (child != null) {
-                                parent = downsampler.apply(parent, child, q);
-                            }
+                        int qx = (q & 1) * half;
+                        int qz = (q >> 1) * half;
+                        if (r[0] >= qx + half || r[2] <= qx || r[1] >= qz + half || r[3] <= qz) {
+                            continue; // Nothing changed in this quadrant.
+                        }
+                        VoxelTile child = load(pos.child(q));
+                        if (child != null) {
+                            parent = downsampler.apply(parent, child, q, r[0], r[1], r[2], r[3]);
                         }
                     }
-                    put(pos, parent);
+                    put(pos, parent, r[0], r[1], r[2], r[3]);
                 }
             }
         } catch (Throwable t) {

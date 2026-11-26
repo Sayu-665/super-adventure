@@ -13,6 +13,7 @@ import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -30,10 +31,18 @@ public final class StateTable implements VoxelKinds {
 
     private final Palette palette;
     private final Reference2IntOpenHashMap<BlockState> ids = new Reference2IntOpenHashMap<>();
-    private volatile Snapshot snapshot = new Snapshot(new BlockState[0], new byte[0], new int[0], new boolean[0]);
+    private volatile Snapshot snapshot = new Snapshot(new BlockState[0], new byte[0], new int[0], new boolean[0], new int[0], new byte[0]);
 
     /** Immutable view of the table; arrays are replaced, never mutated, once published. */
-    public record Snapshot(BlockState[] states, byte[] kinds, int[] coarse, boolean[] opaque) {
+    public record Snapshot(BlockState[] states, byte[] kinds, int[] coarse, boolean[] opaque, int[] lite, byte[] fluid) {
+        /**
+         * Id to mesh at block resolution when fine detail is not wanted: 0 for things too small
+         * to matter from afar (plants, torches, fences), plain water for waterlogged plants.
+         */
+        public int lite(int id) {
+            return id < lite.length ? lite[id] : id;
+        }
+
         public BlockState state(int id) {
             return id < states.length ? states[id] : AIR;
         }
@@ -104,15 +113,21 @@ public final class StateTable implements VoxelKinds {
         byte[] kinds = Arrays.copyOf(old.kinds, size);
         int[] coarse = Arrays.copyOf(old.coarse, size);
         boolean[] opaque = Arrays.copyOf(old.opaque, size);
+        int[] lite = Arrays.copyOf(old.lite, size);
+        byte[] fluid = Arrays.copyOf(old.fluid, size);
         for (int i = old.states.length; i < size; i++) {
             states[i] = AIR;
             coarse[i] = i;
+            lite[i] = i;
+            fluid[i] = -1;
         }
         states[id] = state;
         kinds[id] = (byte) classify(state);
         coarse[id] = id;
         opaque[id] = state.isSolidRender();
-        snapshot = new Snapshot(states, kinds, coarse, opaque);
+        lite[id] = kinds[id] == VoxelKinds.EMPTY ? 0 : id;
+        fluid[id] = (byte) (state.getBlock() instanceof LiquidBlock ? Math.clamp(state.getFluidState().getAmount(), 1, 8) : -1);
+        snapshot = new Snapshot(states, kinds, coarse, opaque, lite, fluid);
     }
 
     private void resolveCoarse(int id) {
@@ -121,10 +136,14 @@ public final class StateTable implements VoxelKinds {
         if (substitute != null) {
             int target = idOf(substitute);
             if (target > 0) {
-                snapshot.coarse[id] = target;
-                snapshot.kinds[id] = VoxelKinds.SOLID;
+                Snapshot now = snapshot;
+                now.coarse[id] = target;
+                now.kinds[id] = now.kinds[target];
+                if (!state.getFluidState().isEmpty()) {
+                    now.lite[id] = target; // A waterlogged plant is just water once detail is dropped.
+                }
                 // Republish so the writes above are visible to other threads.
-                snapshot = new Snapshot(snapshot.states, snapshot.kinds, snapshot.coarse, snapshot.opaque);
+                snapshot = new Snapshot(now.states, now.kinds, now.coarse, now.opaque, now.lite, now.fluid);
             }
         }
     }
@@ -132,6 +151,11 @@ public final class StateTable implements VoxelKinds {
     /** Thin full-footprint covers stand in as their full block once voxels get bigger than a block. */
     private static BlockState coarseSubstitute(BlockState state) {
         Block block = state.getBlock();
+        if (!state.getFluidState().isEmpty() && !(block instanceof LiquidBlock) && !state.isSolidRender()
+                && state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty()) {
+            // Kelp, seagrass and other waterlogged decoration: keep the water, drop the plant.
+            return state.getFluidState().getType().defaultFluidState().createLegacyBlock();
+        }
         if (block instanceof SnowLayerBlock) {
             return Blocks.SNOW_BLOCK.defaultBlockState();
         }
@@ -183,6 +207,23 @@ public final class StateTable implements VoxelKinds {
     public int kind(int id) {
         byte[] kinds = snapshot.kinds;
         return id < kinds.length ? kinds[id] : VoxelKinds.EMPTY;
+    }
+
+    @Override
+    public int fluidNinths(int id) {
+        byte[] fluid = snapshot.fluid;
+        return id < fluid.length ? fluid[id] : -1;
+    }
+
+    @Override
+    public int withFluidNinths(int id, int ninths) {
+        BlockState state = snapshot.state(id);
+        if (!(state.getBlock() instanceof LiquidBlock) || !state.hasProperty(LiquidBlock.LEVEL)) {
+            return id;
+        }
+        // Liquid levels count down from the top: 0 is a source (8/9 full), 7 the thinnest film.
+        int target = idOf(state.setValue(LiquidBlock.LEVEL, 8 - Math.clamp(ninths, 1, 8)));
+        return target > 0 ? target : id;
     }
 
     @Override

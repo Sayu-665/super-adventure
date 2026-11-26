@@ -21,6 +21,14 @@ public final class Downsampler {
      * The child must be exactly twice as tall as the parent.
      */
     public VoxelTile apply(VoxelTile parent, VoxelTile child, int quadrant) {
+        return apply(parent, child, quadrant, 0, 0, VoxelTile.SIZE, VoxelTile.SIZE);
+    }
+
+    /**
+     * Same, but only for the parent columns {@code [px0, px1) x [pz0, pz1)} (clipped to the
+     * quadrant). Lets a single changed chunk update just its own footprint at every level.
+     */
+    public VoxelTile apply(VoxelTile parent, VoxelTile child, int quadrant, int px0, int pz0, int px1, int pz1) {
         int childHeight = child.height();
         if (childHeight != parent.height() * 2) {
             throw new IllegalArgumentException("Child height " + childHeight + " does not match parent " + parent.height());
@@ -33,7 +41,14 @@ public final class Downsampler {
         int half = VoxelTile.SIZE / 2;
         int x0 = (quadrant & 1) * half;
         int z0 = (quadrant >> 1) * half;
-        return parent.withRegion(x0, z0, half, (out, x, z) -> {
+        int rx0 = Math.max(px0, x0);
+        int rz0 = Math.max(pz0, z0);
+        int rx1 = Math.min(px1, x0 + half);
+        int rz1 = Math.min(pz1, z0 + half);
+        if (rx0 >= rx1 || rz0 >= rz1) {
+            return parent;
+        }
+        return parent.withRegion(rx0, rz0, rx1, rz1, (out, x, z) -> {
             int cx = (x - x0) * 2;
             int cz = (z - z0) * 2;
             boolean any = false;
@@ -110,11 +125,44 @@ public final class Downsampler {
             return Voxel.of(0, openSky, openBlock);
         }
         int id = kinds.coarseId(Voxel.id(best));
+        if (bestKind == VoxelKinds.TRANSLUCENT && kinds.fluidNinths(id) >= 0) {
+            id = kinds.withFluidNinths(id, surfaceNinths(y));
+        }
         if (bestKind == VoxelKinds.SOLID) {
             // Opaque blocks hold no light of their own (apart from emission); leaves and the like
             // keep theirs, which is what faces between two such voxels are lit by.
             return Voxel.of(id, Voxel.sky(best), Voxel.block(best));
         }
         return Voxel.of(id, openSky, Math.max(openBlock, Voxel.block(best)));
+    }
+
+    /**
+     * How full the merged voxel is with fluid, so that a coarse water surface sits where the real
+     * one does instead of at the top of an ever taller voxel. Rounded down on purpose: finer
+     * tiles are always nearer the camera, and a far surface that is lower than the near one can
+     * never be looked under, whereas a higher one shows the sea bed through the step.
+     */
+    private int surfaceNinths(int y) {
+        int total = 0;
+        int columns = 0;
+        for (int i = 0; i < 4; i++) {
+            int upper = kinds.coarseId(Voxel.id(cols[i][y + 1]));
+            int lower = kinds.coarseId(Voxel.id(cols[i][y]));
+            int fu = kinds.fluidNinths(upper);
+            int fl = kinds.fluidNinths(lower);
+            if (fu >= 0) {
+                boolean submerged = y + 2 < cols[i].length && kinds.fluidNinths(kinds.coarseId(Voxel.id(cols[i][y + 2]))) >= 0;
+                total += 9 + (submerged ? 9 : fu);
+                columns++;
+            } else if (fl >= 0) {
+                total += kinds.kind(upper) == VoxelKinds.EMPTY ? fl : 18;
+                columns++;
+            }
+        }
+        if (columns == 0) {
+            return 8;
+        }
+        // total is in ninths of a child voxel over two child voxels per column.
+        return Math.clamp(total / (2 * columns), 1, 8);
     }
 }

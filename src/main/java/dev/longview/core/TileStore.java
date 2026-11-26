@@ -14,8 +14,10 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Tile persistence. Tiles are grouped 32x32 into region files per level:
  * {@code <dir>/L<level>/r.<x>.<z>.lvr}. A region is a fixed header of (offset, length) entries
- * followed by appended blobs. Rewritten tiles are appended and the header entry repointed, so a
- * crash can never corrupt an existing tile; the slack is reclaimed when the region is next opened.
+ * followed by blobs. A rewritten tile goes into free space that does not overlap its previous
+ * copy and only then is the header entry repointed, so a crash can never corrupt an existing
+ * tile. Space freed this way is reused by later writes, and a region that still ends up mostly
+ * slack is rewritten compactly the next time it is opened.
  */
 public final class TileStore implements Closeable {
     private static final int MAGIC = 0x4C565231; // "LVR1"
@@ -24,6 +26,9 @@ public final class TileStore implements Closeable {
     private static final int ENTRIES = REGION_SIZE * REGION_SIZE;
     private static final int ENTRY_BYTES = 12;
     private static final int HEADER_BYTES = 4 + ENTRIES * ENTRY_BYTES;
+    /** Blobs start on, and are padded to, multiples of this so freed space is easy to reuse. */
+    private static final long SLOT_ALIGN = 256;
+    private static final long DATA_START = (HEADER_BYTES + SLOT_ALIGN - 1) & -SLOT_ALIGN;
 
     private final Path dir;
     private final ConcurrentHashMap<Long, Region> regions = new ConcurrentHashMap<>();
@@ -131,9 +136,9 @@ public final class TileStore implements Closeable {
         Region(Path file) throws IOException {
             this.file = file;
             open();
-            long live = HEADER_BYTES;
+            long live = DATA_START;
             for (int length : lengths) {
-                live += length;
+                live += capacity(length);
             }
             if (channel.size() > live * 2 + (1 << 20)) {
                 compact();
@@ -178,7 +183,7 @@ public final class TileStore implements Closeable {
         }
 
         synchronized void write(int index, byte[] data) throws IOException {
-            long offset = channel.size();
+            long offset = allocate(data.length);
             writeFully(ByteBuffer.wrap(data), offset);
             ByteBuffer entry = ByteBuffer.allocate(ENTRY_BYTES);
             entry.putLong(offset).putInt(data.length).flip();
@@ -187,12 +192,42 @@ public final class TileStore implements Closeable {
             lengths[index] = data.length;
         }
 
+        private static long capacity(int length) {
+            return (length + (SLOT_ALIGN - 1L)) & -SLOT_ALIGN;
+        }
+
+        /**
+         * First gap between live blobs that fits, else the end of the file. Every live blob,
+         * including the one about to be replaced, counts as occupied.
+         */
+        private long allocate(int length) {
+            long needed = capacity(length);
+            int n = 0;
+            long[] extents = new long[ENTRIES];
+            for (int i = 0; i < ENTRIES; i++) {
+                if (lengths[i] > 0) {
+                    // Offsets are slot aligned and capacities are below 2^24 slots, so both pack into a long.
+                    extents[n++] = offsets[i] << 24 | capacity(lengths[i]) / SLOT_ALIGN;
+                }
+            }
+            java.util.Arrays.sort(extents, 0, n);
+            long cursor = DATA_START;
+            for (int i = 0; i < n; i++) {
+                long start = extents[i] >>> 24;
+                if (start - cursor >= needed) {
+                    return cursor;
+                }
+                cursor = Math.max(cursor, start + (extents[i] & 0xFFFFFF) * SLOT_ALIGN);
+            }
+            return cursor;
+        }
+
         private synchronized void compact() throws IOException {
             Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
             try (FileChannel out = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
                 ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
                 header.putInt(MAGIC);
-                long position = HEADER_BYTES;
+                long position = DATA_START;
                 long[] newOffsets = new long[ENTRIES];
                 for (int i = 0; i < ENTRIES; i++) {
                     if (lengths[i] > 0) {
@@ -203,7 +238,7 @@ public final class TileStore implements Closeable {
                             out.write(blob, position + blob.position());
                         }
                         newOffsets[i] = position;
-                        position += lengths[i];
+                        position += capacity(lengths[i]);
                     }
                     header.putLong(newOffsets[i]).putInt(lengths[i]);
                 }

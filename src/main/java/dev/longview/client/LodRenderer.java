@@ -56,6 +56,7 @@ public final class LodRenderer {
     private static final int CUTOUT = ChunkSectionLayer.CUTOUT.ordinal();
     private static final int TRANSLUCENT = ChunkSectionLayer.TRANSLUCENT.ordinal();
     private static final long FADE_MS = 350;
+    private static final long REBUILD_INTERVAL_MS = 400;
     private static final int SIDE_PLANES = FrustumIntersection.PLANE_MASK_NX | FrustumIntersection.PLANE_MASK_PX
             | FrustumIntersection.PLANE_MASK_NY | FrustumIntersection.PLANE_MASK_PY;
 
@@ -73,6 +74,9 @@ public final class LodRenderer {
         long lastUsed;
         long bytes;
         long readySince;
+        long builtAt;
+        /** Level 0 only: whether the mesh on the GPU is the full-detail variant. */
+        boolean detail;
 
         Entry(int level, int x, int z) {
             this.level = level;
@@ -85,10 +89,10 @@ public final class LodRenderer {
         }
     }
 
-    private record Result(int session, TilePos pos, TileMesher.Mesh mesh) {
+    private record Result(int session, TilePos pos, TileMesher.Mesh mesh, boolean detail) {
     }
 
-    private record Request(Entry entry, double distance) {
+    private record Request(Entry entry, double distance, boolean detail) {
     }
 
     private final LongviewClient client;
@@ -131,6 +135,15 @@ public final class LodRenderer {
     private double camZ;
     private boolean zoomed;
     private int drawnTiles;
+    private long drawnVertices;
+    private final long[] drawnPerLayer = new long[LAYERS.length];
+    private final int[] drawnPerLevel = new int[TilePos.MAX_LEVEL + 1];
+    private long nowMs;
+    /**
+     * Multiplier on the configured voxel size, raised automatically while the meshes in use do
+     * not fit the memory budget and lowered again when there is room. 1 means "as configured".
+     */
+    private double quality = 1.0;
 
     public LodRenderer(LongviewClient client) {
         this.client = client;
@@ -198,8 +211,14 @@ public final class LodRenderer {
                 ready++;
             }
         }
-        return "tiles drawn " + drawnTiles + ", meshes " + ready + " (" + (meshBytes >> 20) + " MiB), building " + inFlight.get()
-                + (zoomed ? ", zoom detail active" : "");
+        StringBuilder levels = new StringBuilder();
+        for (int l = 0; l < drawnPerLevel.length; l++) {
+            levels.append(l == 0 ? "" : "/").append(drawnPerLevel[l]);
+        }
+        return "tiles drawn " + drawnTiles + " (L0.." + TilePos.MAX_LEVEL + ": " + levels + "), " + (drawnVertices / 4000) + "k quads (solid " + (drawnPerLayer[SOLID] / 4000)
+                + "k, cutout " + (drawnPerLayer[CUTOUT] / 4000) + "k, translucent " + (drawnPerLayer[TRANSLUCENT] / 4000) + "k), meshes " + ready
+                + " (" + (meshBytes >> 20) + " MiB), building " + inFlight.get() + (zoomed ? ", zoom detail active" : "")
+                + (quality > 1.01 ? String.format(", detail eased x%.2f to fit the memory budget", quality) : "");
     }
 
     private void ensurePool() {
@@ -340,6 +359,8 @@ public final class LodRenderer {
             meshBytes += e.bytes;
             r.mesh.free();
             e.ready = true;
+            e.detail = r.detail;
+            e.builtAt = now;
             if (!wasReady) {
                 // Only tiles that appear out of nothing fade in from the haze; a tile refining an
                 // already visible parent must swap in at once or it would flash.
@@ -393,8 +414,16 @@ public final class LodRenderer {
             Entry e = entries.get(TilePos.key(level, x, z));
             if (e != null && e.ready) {
                 selected.add(e);
-                if (e.stale && !e.queued) {
-                    requests.add(new Request(e, 0));
+                if (e.queued) {
+                    return;
+                }
+                boolean detail = level == 0 && wantsDetail(e.x, e.z, e.detail);
+                if (detail != e.detail) {
+                    requests.add(new Request(e, 0, detail));
+                } else if (e.stale && nowMs - e.builtAt >= REBUILD_INTERVAL_MS) {
+                    // While chunks stream in, a tile changes many times a second. Rebuilding it at most
+                    // a few times per second keeps the builders free for tiles that have no mesh yet.
+                    requests.add(new Request(e, 0, detail));
                 }
             }
         }
@@ -409,10 +438,28 @@ public final class LodRenderer {
             }
             e.lastUsed = frame;
             if (!e.queued) {
-                requests.add(new Request(e, distance));
+                requests.add(new Request(e, distance, level == 0 && wantsDetail(x, z, false)));
             }
         }
     };
+
+    /**
+     * Whether a level 0 tile is big enough on screen for plants and leaf transparency to be
+     * worth their vertices. A tile that already has them keeps them a little longer, so tiles at
+     * the threshold do not flip back and forth.
+     */
+    private boolean wantsDetail(int x, int z, boolean has) {
+        double minX = (double) x * VoxelTile.SIZE;
+        double minZ = (double) z * VoxelTile.SIZE;
+        double maxX = minX + VoxelTile.SIZE;
+        double maxZ = minZ + VoxelTile.SIZE;
+        double dx = Math.max(0, Math.max(minX - camX, camX - maxX));
+        double dz = Math.max(0, Math.max(minZ - camZ, camZ - maxZ));
+        double scale = zoomed && visible(minX, minZ, maxX, maxZ) ? params.viewScale : params.baseScale;
+        double pixels = scale / Math.max(Math.sqrt(dx * dx + dz * dz), 1.0);
+        double threshold = client.config().detailPixels * quality;
+        return pixels >= (has ? threshold * 0.75 : threshold);
+    }
 
     private boolean visible(double minX, double minZ, double maxX, double maxZ) {
         LodWorld w = world;
@@ -437,7 +484,7 @@ public final class LodRenderer {
         // m11 of a perspective matrix is 1/tan(fov/2), whatever set the field of view (zoom mods,
         // spyglass, sprinting), so this follows the picture actually being rendered.
         params.viewScale = Math.max(params.baseScale, screenHeight * Math.abs(camera.projectionMatrix.m11()) / 2.0);
-        params.maxPixelsPerVoxel = config.pixelsPerVoxel;
+        params.maxPixelsPerVoxel = config.pixelsPerVoxel * quality;
         params.maxDistance = config.lodDistanceBlocks();
         zoomed = params.viewScale > params.baseScale * 1.02;
 
@@ -456,11 +503,15 @@ public final class LodRenderer {
         }
         selected.clear();
         requests.clear();
+        nowMs = System.currentTimeMillis();
         selector.select(params, tiles, output);
     }
 
     private void buildDraws(Minecraft mc, CameraRenderState camera, LodWorld world, Matrix4fc terrainModelView) {
         drawnTiles = 0;
+        drawnVertices = 0;
+        java.util.Arrays.fill(drawnPerLevel, 0);
+        java.util.Arrays.fill(drawnPerLayer, 0);
         if (selected.isEmpty()) {
             return;
         }
@@ -524,6 +575,8 @@ public final class LodRenderer {
                     if (count <= 0) {
                         continue;
                     }
+                    drawnVertices += count;
+                    drawnPerLayer[l] += count;
                     int indices = count / 4 * 6;
                     maxIndices = Math.max(maxIndices, indices);
                     draws[l].add(new RenderPass.Draw<>(0, buffer, null, null, 0, indices, first,
@@ -533,6 +586,7 @@ public final class LodRenderer {
             }
             if (any) {
                 drawnTiles++;
+                drawnPerLevel[e.level]++;
             }
         }
         if (infos.isEmpty() || maxIndices == 0) {
@@ -562,6 +616,7 @@ public final class LodRenderer {
                 break;
             }
             Entry e = request.entry;
+            boolean detail = request.detail;
             e.queued = true;
             e.stale = false;
             inFlight.incrementAndGet();
@@ -570,35 +625,42 @@ public final class LodRenderer {
                 TileMesher.Mesh mesh;
                 try {
                     VoxelTile tile = world.load(pos);
-                    mesh = tile == null ? new TileMesher.Mesh() : meshers.get().build(world, pos, tile, ctx);
+                    mesh = tile == null ? new TileMesher.Mesh() : meshers.get().build(world, pos, tile, ctx, detail);
                 } catch (Throwable t) {
                     LOGGER.error("Could not build LOD mesh for {}", pos, t);
                     mesh = new TileMesher.Mesh();
                 }
-                results.add(new Result(session, pos, mesh));
+                results.add(new Result(session, pos, mesh, detail));
             });
         }
     }
 
-    /** Frees meshes that have not been needed for a while once the budget is exceeded. */
+    /**
+     * Keeps mesh memory within budget: first by freeing meshes that have not been needed for a
+     * while, and if what is on screen alone is too much, by easing off the detail a notch.
+     */
     private void evict(LongviewConfig config) {
         long budget = config.effectiveMeshMemoryBytes();
-        if (meshBytes <= budget && entries.size() < 20000) {
-            return;
-        }
-        List<Entry> idle = new ArrayList<>();
-        for (Entry e : entries.values()) {
-            if (!e.queued && frame - e.lastUsed > 120) {
-                idle.add(e);
+        if (meshBytes > budget || entries.size() > 20000) {
+            List<Entry> idle = new ArrayList<>();
+            for (Entry e : entries.values()) {
+                if (!e.queued && frame - e.lastUsed > 120) {
+                    idle.add(e);
+                }
+            }
+            idle.sort(Comparator.comparingLong(e -> e.lastUsed));
+            for (Entry e : idle) {
+                if (meshBytes <= budget * 3 / 4 && entries.size() < 15000) {
+                    break;
+                }
+                release(e);
+                entries.remove(e.key());
             }
         }
-        idle.sort(Comparator.comparingLong(e -> e.lastUsed));
-        for (Entry e : idle) {
-            if (meshBytes <= budget * 3 / 4 && entries.size() < 15000) {
-                break;
-            }
-            release(e);
-            entries.remove(e.key());
+        if (meshBytes > budget) {
+            quality = Math.min(4.0, quality * 1.12);
+        } else if (quality > 1.0 && meshBytes < budget * 0.6) {
+            quality = Math.max(1.0, quality / 1.06);
         }
     }
 

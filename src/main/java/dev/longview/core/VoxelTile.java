@@ -263,10 +263,15 @@ public final class VoxelTile {
 
     /** Returns a copy of this tile with the columns in {@code [x0, x0+w) x [z0, z0+w)} replaced. */
     public VoxelTile withRegion(int x0, int z0, int w, ColumnWriter writer) {
+        return withRegion(x0, z0, x0 + w, z0 + w, writer);
+    }
+
+    /** Returns a copy of this tile with the columns in {@code [x0, x1) x [z0, z1)} replaced. */
+    public VoxelTile withRegion(int x0, int z0, int x1, int z1, ColumnWriter writer) {
         Builder b = new Builder(height);
         for (int z = 0; z < SIZE; z++) {
             for (int x = 0; x < SIZE; x++) {
-                if (x >= x0 && x < x0 + w && z >= z0 && z < z0 + w) {
+                if (x >= x0 && x < x1 && z >= z0 && z < z1) {
                     writer.write(b, x, z);
                 } else {
                     b.copyColumn(this, column(x, z));

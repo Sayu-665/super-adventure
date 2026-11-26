@@ -23,9 +23,18 @@ public final class LongviewConfig {
      * Lower is sharper and costs more memory; 2 is indistinguishable from real chunks, 4 is cheap.
      */
     public double pixelsPerVoxel = 3.0;
+    /**
+     * On-screen size of one block, in pixels, from which block-resolution terrain is drawn with
+     * every plant and with see-through leaves exactly as real chunks are. Below it the same
+     * resolution is kept but such small detail is left out.
+     */
+    public double detailPixels = 4.0;
     /** Mesh builder threads. 0 picks a value from the CPU core count. */
     public int meshThreads = 0;
-    /** Budget for cached LOD meshes in MiB. 0 picks a value from the memory given to the game. */
+    /**
+     * Budget for LOD meshes in MiB. Detail is eased off automatically when what is on screen would
+     * not fit. 0 picks a value from the memory given to the game.
+     */
     public int meshMemoryMb = 0;
     /** Push render-distance fog out to the LOD distance so far terrain is not fogged away. */
     public boolean extendFog = true;
@@ -61,6 +70,7 @@ public final class LongviewConfig {
     public void sanitize() {
         lodDistanceChunks = Math.clamp(lodDistanceChunks, 16, 1024);
         pixelsPerVoxel = Math.clamp(pixelsPerVoxel, 1.0, 16.0);
+        detailPixels = Math.clamp(detailPixels, 1.0, 64.0);
         meshThreads = Math.clamp(meshThreads, 0, 32);
         meshMemoryMb = Math.clamp(meshMemoryMb, 0, 16384);
         handoffDelayTicks = Math.clamp(handoffDelayTicks, 0, 400);
@@ -89,7 +99,7 @@ public final class LongviewConfig {
             return (long) meshMemoryMb << 20;
         }
         long heap = Runtime.getRuntime().maxMemory();
-        return Math.clamp(heap / 4, 256L << 20, 2048L << 20);
+        return Math.clamp(heap / 4, 384L << 20, 1536L << 20);
     }
 
     public int lodDistanceBlocks() {

@@ -23,6 +23,8 @@ class CoreTest {
     private static final int SNOW_LAYER = 4;
     private static final int SNOW_BLOCK = 5;
     private static final int FLOWER = 6;
+    /** Ids 10..17: water filled to (id - 9) ninths; 17 is a source. */
+    private static final int WATER_NINTHS_BASE = 9;
 
     private static final VoxelKinds KINDS = new VoxelKinds() {
         @Override
@@ -30,8 +32,18 @@ class CoreTest {
             return switch (id) {
                 case STONE, GRASS, SNOW_LAYER, SNOW_BLOCK -> SOLID;
                 case WATER -> TRANSLUCENT;
-                default -> EMPTY;
+                default -> id > WATER_NINTHS_BASE && id <= WATER_NINTHS_BASE + 8 ? TRANSLUCENT : EMPTY;
             };
+        }
+
+        @Override
+        public int fluidNinths(int id) {
+            return id == WATER ? 8 : id > WATER_NINTHS_BASE && id <= WATER_NINTHS_BASE + 8 ? id - WATER_NINTHS_BASE : -1;
+        }
+
+        @Override
+        public int withFluidNinths(int id, int ninths) {
+            return ninths == 8 ? WATER : WATER_NINTHS_BASE + ninths;
         }
 
         @Override
@@ -194,6 +206,44 @@ class CoreTest {
         assertEquals(SNOW_BLOCK, Voxel.id(parent.get(2, 2, 0)), "a snow layer becomes a snow block");
     }
 
+    /** Height of the fluid surface in blocks, as the renderer would draw it at the given level. */
+    private static double surfaceHeight(VoxelTile tile, int level) {
+        for (int y = tile.height() - 1; y >= 0; y--) {
+            int ninths = KINDS.fluidNinths(Voxel.id(tile.get(3, y, 3)));
+            if (ninths >= 0) {
+                return (y + ninths / 9.0) * (1 << level);
+            }
+        }
+        throw new AssertionError("no fluid");
+    }
+
+    @Test
+    void coarseWaterSurfacesStayAtTheRealWaterLevelAndNeverAboveIt() {
+        // Sea level as in the overworld: the top water block is the lower half of its level 1 voxel.
+        for (int top : new int[] {126, 127, 125, 100}) {
+            VoxelTile.Builder b = new VoxelTile.Builder(256);
+            for (int i = 0; i < VoxelTile.COLUMNS; i++) {
+                b.beginColumn(0);
+                b.add(Voxel.of(STONE, 0, 0), 40);
+                b.add(Voxel.of(WATER, 10, 0), top + 1 - 40);
+                b.add(Voxel.of(0, 15, 0), 256 - top - 1);
+                b.endColumn();
+            }
+            VoxelTile tile = b.build();
+            double real = surfaceHeight(tile, 0);
+            assertEquals(top + 8 / 9.0, real, 1e-9);
+            double previous = real;
+            Downsampler downsampler = new Downsampler(KINDS);
+            for (int level = 1; level <= 4; level++) {
+                tile = downsampler.apply(VoxelTile.empty(tile.height() / 2), tile, 0);
+                double surface = surfaceHeight(tile, level);
+                assertTrue(surface <= previous + 1e-9, "level " + level + " water (" + surface + ") must not rise above level " + (level - 1) + " (" + previous + ")");
+                assertTrue(real - surface < (1 << level) / 9.0 + 0.2, "level " + level + " water " + surface + " strays too far below " + real);
+                previous = surface;
+            }
+        }
+    }
+
     @Test
     void storePersistsOverwritesAndReopens(@TempDir Path dir) throws Exception {
         TilePos a = new TilePos(0, -3, 70);
@@ -218,27 +268,38 @@ class CoreTest {
     }
 
     @Test
-    void storeCompactsSlackAndSurvivesTornWrites(@TempDir Path dir) throws Exception {
+    void storeReusesFreedSpaceAndSurvivesTornWrites(@TempDir Path dir) throws Exception {
         TilePos pos = new TilePos(1, 5, 5);
+        TilePos other = new TilePos(1, 6, 5);
         byte[] big = new byte[300_000];
+        Random rnd = new Random(7);
         try (TileStore store = new TileStore(dir)) {
-            for (int i = 0; i < 12; i++) {
+            // The same tiles rewritten over and over, as happens while chunks stream in.
+            for (int i = 0; i < 200; i++) {
                 big[0] = (byte) i;
-                store.write(pos, big);
+                store.write(pos, java.util.Arrays.copyOf(big, 250_000 + rnd.nextInt(50_000)));
+                store.write(other, new byte[] {(byte) i, 1, 2});
             }
+            assertEquals((byte) 199, store.read(pos)[0]);
+            assertEquals((byte) 199, store.read(other)[0]);
         }
         Path file = dir.resolve("L1").resolve("r.0.0.lvr");
-        assertTrue(Files.size(file) > 3_000_000);
+        assertTrue(Files.size(file) < 1_000_000, "rewrites must not grow the file without bound: " + Files.size(file));
         try (TileStore store = new TileStore(dir)) {
-            assertEquals(11, store.read(pos)[0]);
+            assertEquals((byte) 199, store.read(pos)[0]);
+            assertEquals((byte) 199, store.read(other)[0]);
+            // Growing a tile moves it; the neighbour must stay intact.
+            store.write(other, new byte[400_000]);
+            assertEquals((byte) 199, store.read(pos)[0]);
+            assertEquals(400_000, store.read(other).length);
+            store.write(other, new byte[] {42});
         }
-        assertTrue(Files.size(file) < 400_000, "slack reclaimed on open");
-        // Chop the blob in half: the tile must read as absent, not as garbage.
+        // Chop the file inside the big blob: that tile must read as absent, not as garbage.
         try (var ch = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.WRITE)) {
-            ch.truncate(Files.size(file) - 150_000);
+            ch.truncate(12292 + 256 + 100_000);
         }
         try (TileStore store = new TileStore(dir)) {
-            assertFalse(store.exists(pos));
+            assertFalse(store.exists(pos) && store.exists(other), "a truncated blob is dropped");
         }
     }
 

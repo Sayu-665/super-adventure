@@ -31,6 +31,11 @@ public final class ChunkSnapshot {
     private final DataLayer[] block;
     private final String[] biomes = new String[16];
     private final boolean hasSkyLight;
+    /**
+     * The chunk has no sky light data at all. That is what a chunk looks like in the instant it
+     * unloads, after the game has already let go of its lighting.
+     */
+    private final boolean skyMissing;
 
     @SuppressWarnings("unchecked")
     private ChunkSnapshot(LevelChunk chunk, ClientLevel level) {
@@ -56,6 +61,11 @@ public final class ChunkSnapshot {
             sky[i] = s == null ? null : s.copy();
             block[i] = b == null || b.isEmpty() ? null : b.copy();
         }
+        boolean anySky = false;
+        for (DataLayer layer : sky) {
+            anySky |= layer != null;
+        }
+        this.skyMissing = hasSkyLight && !anySky;
         for (int qz = 0; qz < 4; qz++) {
             for (int qx = 0; qx < 4; qx++) {
                 int surface = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, qx * 4 + 2, qz * 4 + 2);
@@ -89,6 +99,9 @@ public final class ChunkSnapshot {
             }
         }
         int padding = minY - grid.baseY();
+        int blocks = sections * 16;
+        int[] ids = new int[blocks];
+        int[] skies = new int[blocks];
         BlockState[] lastState = new BlockState[1];
         int[] lastId = new int[1];
         return tile.withRegion(x0, z0, 16, (out, x, z) -> {
@@ -99,14 +112,9 @@ public final class ChunkSnapshot {
             for (int i = 0; i < sections; i++) {
                 PalettedContainer<BlockState> container = states[i];
                 DataLayer s = sky[i];
-                DataLayer b = block[i];
                 int inherited = 0;
                 if (s == null && hasSkyLight) {
                     inherited = skySource[i] < 0 ? 15 : sky[skySource[i]].get(lx, 0, lz);
-                }
-                if (container == null && s == null && b == null) {
-                    out.add(Voxel.of(0, inherited, 0), 16);
-                    continue;
                 }
                 for (int y = 0; y < 16; y++) {
                     int id = 0;
@@ -118,9 +126,28 @@ public final class ChunkSnapshot {
                         }
                         id = lastId[0];
                     }
-                    int skyValue = s != null ? s.get(lx, y, lz) : inherited;
+                    ids[i * 16 + y] = id;
+                    skies[i * 16 + y] = s != null ? s.get(lx, y, lz) : inherited;
+                }
+            }
+            if (skyMissing) {
+                // No lighting to read: estimate it straight down the column. Daylight passes
+                // through air, loses one level per block of water or leaves, and stops at rock.
+                StateTable.Snapshot snapshot = table.snapshot();
+                int level = 15;
+                for (int y = blocks - 1; y >= 0; y--) {
+                    int id = ids[y];
+                    if (id != 0) {
+                        level = snapshot.opaque(id) ? 0 : Math.max(0, level - 1);
+                    }
+                    skies[y] = level;
+                }
+            }
+            for (int i = 0; i < sections; i++) {
+                DataLayer b = block[i];
+                for (int y = 0; y < 16; y++) {
                     int blockValue = b != null ? b.get(lx, y, lz) : 0;
-                    out.add(Voxel.of(id, skyValue, blockValue), 1);
+                    out.add(Voxel.of(ids[i * 16 + y], skies[i * 16 + y], blockValue), 1);
                 }
             }
             out.endColumn();

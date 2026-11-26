@@ -25,6 +25,12 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 
+    // Extra mod jars for the client game test, to try Longview next to other mods:
+    //   ./gradlew runClientGameTest -PextraMods=/path/sodium.jar,/path/iris.jar
+    if (project.hasProperty('extraMods')) {
+        project.property('extraMods').split(',').each { gametestRuntimeOnly files(it) }
+    }
+
     testImplementation platform('org.junit:junit-bom:5.11.4')
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'

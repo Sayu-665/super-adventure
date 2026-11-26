@@ -18,4 +18,18 @@ public interface VoxelKinds {
     default int coarseId(int id) {
         return id;
     }
+
+    /**
+     * How full a fluid voxel is, in ninths of its height: 8 for a source (fluids never quite
+     * reach the top of their block), 1..7 for shallower states, or -1 if the id is not a plain
+     * fluid.
+     */
+    default int fluidNinths(int id) {
+        return -1;
+    }
+
+    /** The same fluid as {@code id} filled to {@code ninths} (1..8) of its voxel. */
+    default int withFluidNinths(int id, int ninths) {
+        return id;
+    }
 }

@@ -22,10 +22,12 @@ import net.minecraft.client.renderer.block.FluidStateModelSet;
 import net.minecraft.client.renderer.block.ModelBlockRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -45,8 +47,13 @@ public final class TileMesher {
     private static final int BORDER = SIZE + 2;
     /** How many voxels the tile's edge walls reach down, to hide seams between LOD levels. */
     private static final int SKIRT = 2;
-    /** Scratch marker for "treat as solid rock": below the grid and unlit cave air. */
+    /** Scratch marker for "solid, never drawn": below the grid and under never-seen terrain. */
     private static final int SOLID_MARK = -1;
+    /**
+     * Scratch marker for sealed-off cave interior. It behaves as rock, and is drawn as rock where
+     * it borders open space, so a cave mouth looks plugged rather than like a hole in the world.
+     */
+    private static final int CAVE_MARK = -2;
     private static final ChunkSectionLayer[] LAYERS = ChunkSectionLayer.values();
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
     private static final BlockState ROCK = Blocks.STONE.defaultBlockState();
@@ -97,6 +104,8 @@ public final class TileMesher {
     private final View view = new View();
     private final FluidSink[] fluidSinks = new FluidSink[LAYERS.length];
     private int[] vox = new int[0];
+    private boolean leafCull;
+    private int leafIndex;
     private int stride;
     private int height;
 
@@ -111,7 +120,12 @@ public final class TileMesher {
         return ((lx + 1) * BORDER + (lz + 1)) * stride + ly + 1;
     }
 
-    public Mesh build(LodWorld world, TilePos pos, VoxelTile tile, Context ctx) {
+    /**
+     * @param detail at level 0 only: mesh every block exactly as the game would (plants, fancy
+     *               leaves). Without it, the tile is still one voxel per block but leaves out
+     *               what cannot be made out at a distance, at a fraction of the vertex count.
+     */
+    public Mesh build(LodWorld world, TilePos pos, VoxelTile tile, Context ctx, boolean detail) {
         StateTable.Snapshot table = world.states.snapshot();
         int level = pos.level();
         height = tile.height();
@@ -121,7 +135,8 @@ public final class TileMesher {
             vox = new int[needed];
         }
         int originY = world.grid.baseY() >> level;
-        fill(tile, world, table, ctx, originY, level);
+        boolean full = level == 0 && detail;
+        fill(tile, world, table, ctx, originY, level, level == 0 && !detail);
         view.begin(world, pos, tile, table, ctx, originY);
 
         Arrays.fill(counts, 0);
@@ -135,6 +150,9 @@ public final class TileMesher {
             counts[layer] += 4;
         };
         BlockQuadOutput opaqueOutput = (x, y, z, quad, instance) -> {
+            if (leafCull && isLeaves(table, vox[leafIndex + neighbourOffset(quad.direction())])) {
+                return; // Faces between two leaf voxels are never seen from a distance.
+            }
             int layer = ChunkSectionLayer.SOLID.ordinal();
             builder(layer).putBlockBakedQuad(x, y, z, quad, instance);
             counts[layer] += 4;
@@ -162,16 +180,32 @@ public final class TileMesher {
                             int i = base + ly;
                             int v = vox[i];
                             int id = v & Voxel.ID_MASK;
-                            if (id == 0 || v == SOLID_MARK) {
+                            if (v == SOLID_MARK) {
                                 continue;
                             }
-                            if (table.opaque(id)
+                            boolean plug = v == CAVE_MARK;
+                            if (!plug && id == 0) {
+                                continue;
+                            }
+                            if ((plug || table.opaque(id))
                                     && occludes(table, vox[i + up]) && occludes(table, vox[i - up])
                                     && occludes(table, vox[i + east]) && occludes(table, vox[i - east])
                                     && occludes(table, vox[i + south]) && occludes(table, vox[i - south])) {
                                 continue; // Buried: the common case, skipped without touching the tessellator.
                             }
-                            BlockState state = table.state(id);
+                            BlockState state = plug ? ROCK : table.state(id);
+                            // Beyond full resolution, canopies are drawn the way "fast" leaves are:
+                            // opaque and without the faces buried inside them. This is by far the
+                            // largest saving in forests and makes no visible difference out there.
+                            leafCull = !full && state.getBlock() instanceof LeavesBlock;
+                            if (leafCull) {
+                                leafIndex = i;
+                                if (hidesLeaf(table, vox[i + up]) && hidesLeaf(table, vox[i - up])
+                                        && hidesLeaf(table, vox[i + east]) && hidesLeaf(table, vox[i - east])
+                                        && hidesLeaf(table, vox[i + south]) && hidesLeaf(table, vox[i - south])) {
+                                    continue;
+                                }
+                            }
                             cursor.set(originX + lx, originY + ly, originZ + lz);
                             FluidState fluid = state.getFluidState();
                             if (!fluid.isEmpty()) {
@@ -186,7 +220,7 @@ public final class TileMesher {
                             }
                             if (state.getRenderShape() == RenderShape.MODEL) {
                                 blockRenderer.tesselateBlock(
-                                        ModelBlockRenderer.forceOpaque(ctx.cutoutLeaves(), state) ? opaqueOutput : quadOutput,
+                                        leafCull || ModelBlockRenderer.forceOpaque(ctx.cutoutLeaves(), state) ? opaqueOutput : quadOutput,
                                         lx, ly, lz, view, cursor, state, ctx.blockModels().get(state), state.getSeed(cursor));
                             }
                         }
@@ -244,14 +278,33 @@ public final class TileMesher {
         return b;
     }
 
+    private static boolean isLeaves(StateTable.Snapshot table, int voxel) {
+        return voxel != SOLID_MARK && voxel != CAVE_MARK && table.state(voxel & Voxel.ID_MASK).getBlock() instanceof LeavesBlock;
+    }
+
+    private static boolean hidesLeaf(StateTable.Snapshot table, int voxel) {
+        return occludes(table, voxel) || isLeaves(table, voxel);
+    }
+
+    private int neighbourOffset(Direction direction) {
+        return switch (direction) {
+            case UP -> 1;
+            case DOWN -> -1;
+            case EAST -> BORDER * stride;
+            case WEST -> -BORDER * stride;
+            case SOUTH -> stride;
+            case NORTH -> -stride;
+        };
+    }
+
     private static boolean occludes(StateTable.Snapshot table, int voxel) {
-        return voxel == SOLID_MARK || table.opaque(voxel & Voxel.ID_MASK);
+        return voxel == SOLID_MARK || voxel == CAVE_MARK || table.opaque(voxel & Voxel.ID_MASK);
     }
 
     /** Expands the tile into the dense scratch grid, including its one-voxel border. */
-    private void fill(VoxelTile tile, LodWorld world, StateTable.Snapshot table, Context ctx, int originY, int level) {
+    private void fill(VoxelTile tile, LodWorld world, StateTable.Snapshot table, Context ctx, int originY, int level, boolean lite) {
         int topAir = world.hasSkyLight ? Voxel.of(0, 15, 0) : Voxel.AIR;
-        // Unlit air below sea level is cave interior nobody can see from afar: treating it as rock
+        // Unlit space below sea level is cave interior nobody can see from afar: treating it as rock
         // removes every cave surface from the mesh. Dimensions without sky light are all "cave".
         int cullBelow = ctx.caveCulling() && world.hasSkyLight
                 ? Math.clamp(((world.seaLevel - 8) >> level) - originY, 0, height)
@@ -264,10 +317,29 @@ public final class TileMesher {
                 int column = VoxelTile.column(lx, lz);
                 tile.expandColumn(column, vox, base, 1);
                 boolean captured = !tile.isColumnEmpty(column);
-                for (int ly = 0; ly < cullBelow; ly++) {
+                if (lite) {
+                    for (int ly = 0; ly < height; ly++) {
+                        int v = vox[base + ly];
+                        int id = v & Voxel.ID_MASK;
+                        if (id != 0) {
+                            int to = table.lite(id);
+                            if (to != id) {
+                                vox[base + ly] = (v & ~Voxel.ID_MASK) | to;
+                            }
+                        }
+                    }
+                }
+                // Top-down: once the column has gone through something solid, whatever unlit
+                // space follows below sea level is cave interior, flooded or not. The open sea
+                // above the sea bed is never touched, however deep and dark it is.
+                boolean covered = false;
+                for (int ly = height - 1; ly >= 0; ly--) {
                     int v = vox[base + ly];
-                    if ((v & Voxel.ID_MASK) == 0 && Voxel.sky(v) == 0) {
-                        vox[base + ly] = SOLID_MARK;
+                    int id = v & Voxel.ID_MASK;
+                    if (id != 0 && table.opaque(id)) {
+                        covered = true;
+                    } else if (covered && ly < cullBelow && Voxel.sky(v) == 0) {
+                        vox[base + ly] = CAVE_MARK;
                     }
                 }
                 if (!captured) {
@@ -294,7 +366,7 @@ public final class TileMesher {
                 for (int ly = 0; ly < height; ly++) {
                     int own = vox[src + ly];
                     int ownId = own & Voxel.ID_MASK;
-                    if (own != SOLID_MARK && ownId != 0 && !table.opaque(ownId)) {
+                    if (own != SOLID_MARK && own != CAVE_MARK && ownId != 0 && !table.opaque(ownId)) {
                         // No skirts on water, glass or leaves: they would show through as a grid.
                         vox[dst + ly] = own;
                     } else {
@@ -423,7 +495,7 @@ public final class TileMesher {
         @Override
         public BlockState getBlockState(BlockPos pos) {
             int v = voxel(pos);
-            if (v == SOLID_MARK) {
+            if (v == SOLID_MARK || v == CAVE_MARK) {
                 return ROCK;
             }
             int id = v & Voxel.ID_MASK;
@@ -448,7 +520,7 @@ public final class TileMesher {
         @Override
         public int getBrightness(LightLayer layer, BlockPos pos) {
             int v = voxel(pos);
-            if (v == SOLID_MARK) {
+            if (v == SOLID_MARK || v == CAVE_MARK) {
                 return 0;
             }
             return layer == LightLayer.SKY ? Voxel.sky(v) : Voxel.block(v);
@@ -457,7 +529,7 @@ public final class TileMesher {
         @Override
         public int getRawBrightness(BlockPos pos, int darkening) {
             int v = voxel(pos);
-            if (v == SOLID_MARK) {
+            if (v == SOLID_MARK || v == CAVE_MARK) {
                 return 0;
             }
             return Math.max(Voxel.sky(v) - darkening, Voxel.block(v));
