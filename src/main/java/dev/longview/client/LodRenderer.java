@@ -39,6 +39,8 @@ import net.minecraft.world.level.block.Blocks;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,6 +57,8 @@ public final class LodRenderer {
     private static final int SOLID = ChunkSectionLayer.SOLID.ordinal();
     private static final int CUTOUT = ChunkSectionLayer.CUTOUT.ordinal();
     private static final int TRANSLUCENT = ChunkSectionLayer.TRANSLUCENT.ordinal();
+    private static final Vector4f WHITE = new Vector4f(1.0f, 1.0f, 1.0f, 1.0f);
+    private static final Matrix4f IDENTITY = new Matrix4f();
     private static final long FADE_MS = 350;
     private static final long REBUILD_INTERVAL_MS = 400;
     private static final int SIDE_PLANES = FrustumIntersection.PLANE_MASK_NX | FrustumIntersection.PLANE_MASK_PX
@@ -128,6 +132,10 @@ public final class LodRenderer {
      * the game mid-frame.
      */
     private DynamicGpuDataStorageMapped<DynamicGpuData.ChunkSectionInfo> sectionStorage;
+    /** Per-tile transforms for the block pipelines; see {@link ShaderCompat}. */
+    private DynamicGpuDataStorageMapped<DynamicGpuData.Transform> transformStorage;
+    private GpuBufferSlice[] transformUbos;
+    private boolean blockMode;
     private GpuBufferSlice[] sectionUbos;
     private int maxIndices;
     private double camX;
@@ -218,7 +226,7 @@ public final class LodRenderer {
         return "tiles drawn " + drawnTiles + " (L0.." + TilePos.MAX_LEVEL + ": " + levels + "), " + (drawnVertices / 4000) + "k quads (solid " + (drawnPerLayer[SOLID] / 4000)
                 + "k, cutout " + (drawnPerLayer[CUTOUT] / 4000) + "k, translucent " + (drawnPerLayer[TRANSLUCENT] / 4000) + "k), meshes " + ready
                 + " (" + (meshBytes >> 20) + " MiB), building " + inFlight.get() + (zoomed ? ", zoom detail active" : "")
-                + (quality > 1.01 ? String.format(", detail eased x%.2f to fit the memory budget", quality) : "");
+                + (blockMode ? ", block pipelines (shader pack)" : "") + (quality > 1.01 ? String.format(", detail eased x%.2f to fit the memory budget", quality) : "");
     }
 
     private void ensurePool() {
@@ -248,6 +256,9 @@ public final class LodRenderer {
         if (sectionStorage != null) {
             sectionStorage.endFrame();
         }
+        if (transformStorage != null) {
+            transformStorage.endFrame();
+        }
         for (List<?> list : draws) {
             list.clear();
         }
@@ -259,6 +270,7 @@ public final class LodRenderer {
         }
         try {
             ensurePool();
+            blockMode = ShaderCompat.useBlockPipelines(config);
             refreshContext(mc, world, config);
             if (frame % 20 == 0) {
                 probeFormats();
@@ -518,6 +530,7 @@ public final class LodRenderer {
         long now = System.currentTimeMillis();
         ChunkTracker chunks = client.chunks();
         List<DynamicGpuData.ChunkSectionInfo> infos = new ArrayList<>(selected.size());
+        String uniform = blockMode ? "DynamicTransforms" : "ChunkSection";
         maxIndices = 0;
         for (Entry e : selected) {
             int size = VoxelTile.SIZE << e.level;
@@ -580,7 +593,7 @@ public final class LodRenderer {
                     int indices = count / 4 * 6;
                     maxIndices = Math.max(maxIndices, indices);
                     draws[l].add(new RenderPass.Draw<>(0, buffer, null, null, 0, indices, first,
-                            (ubos, uploader) -> uploader.setUniform("ChunkSection", ubos[infoIndex])));
+                            (ubos, uploader) -> uploader.setUniform(uniform, ubos[infoIndex])));
                     any = true;
                 }
             }
@@ -592,12 +605,26 @@ public final class LodRenderer {
         if (infos.isEmpty() || maxIndices == 0) {
             return;
         }
-        GpuTextureView atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
-        terrainUbo = RenderSystem.getDynamicUniforms().writeTerrainTransform(terrainModelView, atlas.getWidth(0), atlas.getHeight(0));
-        if (sectionStorage == null) {
-            sectionStorage = new DynamicGpuDataStorageMapped<>("Longview Sections UBO", DynamicGpuData.CHUNK_SECTION_UBO_SIZE, GpuBuffer.USAGE_UNIFORM, 256);
+        if (blockMode) {
+            // The block shader places geometry at Position + ModelOffset, relative to the camera.
+            DynamicGpuData.Transform[] transforms = new DynamicGpuData.Transform[infos.size()];
+            for (int i = 0; i < transforms.length; i++) {
+                DynamicGpuData.ChunkSectionInfo info = infos.get(i);
+                transforms[i] = new DynamicGpuData.Transform(terrainModelView, WHITE,
+                        new Vector3f((float) (info.x() - camX), (float) (info.y() - camY), (float) (info.z() - camZ)), IDENTITY);
+            }
+            if (transformStorage == null) {
+                transformStorage = new DynamicGpuDataStorageMapped<>("Longview Transforms UBO", DynamicGpuData.TRANSFORM_UBO_SIZE, GpuBuffer.USAGE_UNIFORM, 256);
+            }
+            transformUbos = transformStorage.writeData(transforms);
+        } else {
+            GpuTextureView atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+            terrainUbo = RenderSystem.getDynamicUniforms().writeTerrainTransform(terrainModelView, atlas.getWidth(0), atlas.getHeight(0));
+            if (sectionStorage == null) {
+                sectionStorage = new DynamicGpuDataStorageMapped<>("Longview Sections UBO", DynamicGpuData.CHUNK_SECTION_UBO_SIZE, GpuBuffer.USAGE_UNIFORM, 256);
+            }
+            sectionUbos = sectionStorage.writeData(infos.toArray(new DynamicGpuData.ChunkSectionInfo[0]));
         }
-        sectionUbos = sectionStorage.writeData(infos.toArray(new DynamicGpuData.ChunkSectionInfo[0]));
         RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(maxIndices);
         frameActive = true;
     }
@@ -667,7 +694,12 @@ public final class LodRenderer {
     // ---- drawing ---------------------------------------------------------------------------
 
     private void bind(RenderPass pass, GpuSampler sampler, GpuTextureView atlas) {
-        pass.setUniform("TerrainUniform", terrainUbo);
+        // Never assume the pass still has the game's standard uniforms: another mod may have
+        // swapped in a pass of its own that only carries what its own draws need.
+        RenderSystem.bindDefaultUniforms(pass);
+        if (!blockMode) {
+            pass.setUniform("TerrainUniform", terrainUbo);
+        }
         pass.setUniform("Sampler0", atlas, sampler);
         pass.setUniform("Sampler2", Minecraft.getInstance().gameRenderer.lightmap(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
     }
@@ -680,7 +712,11 @@ public final class LodRenderer {
         GpuBuffer indexBuffer = indices.getBuffer(maxIndices);
         IndexType indexType = indices.type();
         pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
-        pass.drawMultipleIndexed(draws[layer], indexBuffer, indexType, List.of("ChunkSection"), sectionUbos);
+        if (blockMode) {
+            pass.drawMultipleIndexed(draws[layer], indexBuffer, indexType, List.of("DynamicTransforms"), transformUbos);
+        } else {
+            pass.drawMultipleIndexed(draws[layer], indexBuffer, indexType, List.of("ChunkSection"), sectionUbos);
+        }
     }
 
     /** Solid and cutout LOD terrain, right after the game's own opaque terrain in the same pass. */
@@ -690,8 +726,8 @@ public final class LodRenderer {
         }
         pass.pushDebugGroup(() -> "Longview opaque");
         bind(pass, sampler, atlas);
-        drawLayer(pass, SOLID, ChunkSectionLayer.SOLID.pipeline(false));
-        drawLayer(pass, CUTOUT, ChunkSectionLayer.CUTOUT.pipeline(false));
+        drawLayer(pass, SOLID, blockMode ? RenderPipelines.SOLID_BLOCK : ChunkSectionLayer.SOLID.pipeline(false));
+        drawLayer(pass, CUTOUT, blockMode ? RenderPipelines.CUTOUT_BLOCK : ChunkSectionLayer.CUTOUT.pipeline(false));
         pass.popDebugGroup();
     }
 
@@ -702,7 +738,7 @@ public final class LodRenderer {
         }
         pass.pushDebugGroup(() -> "Longview translucent");
         bind(pass, sampler, atlas);
-        drawLayer(pass, TRANSLUCENT, ChunkSectionLayer.TRANSLUCENT.pipeline(false));
+        drawLayer(pass, TRANSLUCENT, blockMode ? ShaderCompat.translucentPipeline() : ChunkSectionLayer.TRANSLUCENT.pipeline(false));
         pass.popDebugGroup();
     }
 
@@ -713,7 +749,7 @@ public final class LodRenderer {
         }
         try (RenderPass pass = OitRenderPassProvider.createRenderPass(stage, () -> "Longview terrain", oit)) {
             bind(pass, sampler, atlas);
-            drawLayer(pass, TRANSLUCENT, RenderPipelines.OIT_TERRAIN.getPipeline(stage));
+            drawLayer(pass, TRANSLUCENT, (blockMode ? RenderPipelines.OIT_TRANSLUCENT_BLOCK : RenderPipelines.OIT_TERRAIN).getPipeline(stage));
         }
     }
 }

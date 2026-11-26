@@ -1,10 +1,13 @@
 package dev.longview.test;
 
 import dev.longview.client.LongviewClient;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
 import net.minecraft.world.level.ChunkPos;
 import org.slf4j.Logger;
@@ -17,7 +20,10 @@ import org.slf4j.LoggerFactory;
  * directory's {@code screenshots} folder for comparison by eye.
  *
  * <p>{@code -Dlongview.test.radius=N} sets how many 192-block steps are explored in each
- * direction (default 1); {@code -Dlongview.test.oit=true} uses improved transparency.
+ * direction (default 1); {@code -Dlongview.test.oit=true} uses improved transparency;
+ * {@code -Dlongview.test.shaderpack=true} (with Iris installed) additionally switches on a tiny
+ * built-in shader pack that paints all terrain red, to show that LOD terrain goes through the
+ * pack's terrain program like real chunks do.
  */
 public class LongviewGameTest implements FabricClientGameTest {
     private static final Logger LOGGER = LoggerFactory.getLogger("LongviewTest");
@@ -97,7 +103,9 @@ public class LongviewGameTest implements FabricClientGameTest {
             // Standing on the ground with a short render distance: real chunks up close, LOD
             // taking over where they end. The two must meet without gaps or doubled terrain.
             context.runOnClient(mc -> mc.options.renderDistance().set(4));
-            world.getServer().runCommand("execute as @a positioned 96 0 40 positioned over world_surface run tp @s ~ ~14 ~ -60 12");
+            world.getServer().runCommand("tp @a 96 200 40");
+            context.waitTicks(60);
+            world.getServer().runCommand("execute as @a at @s positioned over world_surface run tp @s ~ ~14 ~ -60 12");
             context.waitTicks(100);
             waitForChunks(context, true);
             context.waitTicks(100);
@@ -110,6 +118,29 @@ public class LongviewGameTest implements FabricClientGameTest {
                 LongviewClient.get().config().enabled = true;
                 mc.options.renderDistance().set(2);
             });
+
+            if (Boolean.getBoolean("longview.test.shaderpack")) {
+                context.runOnClient(mc -> {
+                    LongviewClient.get().config().enabled = true;
+                    mc.options.renderDistance().set(4);
+                });
+                context.waitTicks(100);
+                waitForChunks(context, true);
+                context.waitTicks(60);
+                context.runOnClient(LongviewGameTest::enableTestShaderPack);
+                context.waitTicks(120);
+                log(context, "shader pack on");
+                context.takeScreenshot("5c-shaderpack-with-lod");
+                context.runOnClient(mc -> LongviewClient.get().config().enabled = false);
+                context.waitTicks(10);
+                context.takeScreenshot("5d-shaderpack-vanilla-only");
+                context.runOnClient(mc -> {
+                    LongviewClient.get().config().enabled = true;
+                    setShaders(false);
+                    mc.options.renderDistance().set(2);
+                });
+                context.waitTicks(60);
+            }
 
             // Low and level: the horizon view where seams and water artefacts would show.
             world.getServer().runCommand("tp @a 0 110 0 -45 5");
@@ -155,6 +186,64 @@ public class LongviewGameTest implements FabricClientGameTest {
             }
             return !rendered || mc.levelRenderer.hasRenderedAllSections();
         }, 20000);
+    }
+
+    /** Writes a minimal OptiFine-format pack that tints terrain red and tells Iris to use it. */
+    private static void enableTestShaderPack(Minecraft mc) {
+        try {
+            Path shaders = mc.gameDirectory.toPath().resolve("shaderpacks").resolve("LongviewTestPack").resolve("shaders");
+            Files.createDirectories(shaders);
+            String vertex = """
+                    #version 330 compatibility
+                    out vec2 texcoord;
+                    out vec2 lmcoord;
+                    out vec4 glcolor;
+                    void main() {
+                        gl_Position = ftransform();
+                        texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+                        lmcoord = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;
+                        glcolor = gl_Color;
+                    }
+                    """;
+            String fragment = """
+                    #version 330 compatibility
+                    uniform sampler2D gtexture;
+                    uniform sampler2D lightmap;
+                    in vec2 texcoord;
+                    in vec2 lmcoord;
+                    in vec4 glcolor;
+                    /* RENDERTARGETS: 0 */
+                    layout(location = 0) out vec4 color;
+                    void main() {
+                        color = texture(gtexture, texcoord) * glcolor * texture(lightmap, lmcoord);
+                        if (color.a < 0.1) discard;
+                        color.rgb = mix(color.rgb, vec3(TINT), 0.6);
+                    }
+                    """;
+            Files.writeString(shaders.resolve("gbuffers_terrain.vsh"), vertex);
+            Files.writeString(shaders.resolve("gbuffers_terrain.fsh"), fragment.replace("TINT", "1.0, 0.0, 0.0"));
+            Files.writeString(shaders.resolve("gbuffers_water.vsh"), vertex);
+            Files.writeString(shaders.resolve("gbuffers_water.fsh"), fragment.replace("TINT", "0.0, 1.0, 0.0"));
+            Class<?> iris = Class.forName("net.irisshaders.iris.Iris");
+            Object config = iris.getMethod("getIrisConfig").invoke(null);
+            config.getClass().getMethod("setShaderPackName", String.class).invoke(config, "LongviewTestPack");
+            setShaders(true);
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not enable the test shader pack (is Iris installed?)", e);
+        }
+    }
+
+    private static void setShaders(boolean enabled) {
+        try {
+            Class<?> iris = Class.forName("net.irisshaders.iris.Iris");
+            Object config = iris.getMethod("getIrisConfig").invoke(null);
+            config.getClass().getMethod("setShadersEnabled", boolean.class).invoke(config, enabled);
+            config.getClass().getMethod("save").invoke(config); // reload() re-reads the file
+            iris.getMethod("reload").invoke(null);
+            LOGGER.info("Shaders {}: pack in use = {}", enabled ? "on" : "off", iris.getMethod("getCurrentPackName").invoke(null));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static void log(ClientGameTestContext context, String when) {

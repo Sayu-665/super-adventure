@@ -38,6 +38,12 @@ public final class LongviewConfig {
     public int meshMemoryMb = 0;
     /** Push render-distance fog out to the LOD distance so far terrain is not fogged away. */
     public boolean extendFog = true;
+    /**
+     * Which of the game's pipelines LOD terrain is drawn with: "terrain" (chunk terrain), "block"
+     * (the pipelines moving blocks use, which shader mods re-shade), or "auto" to use "block"
+     * whenever a shader pack is active.
+     */
+    public String pipelines = "auto";
     /** Skip unlit cave surfaces below sea level; they are never visible from afar. */
     public boolean caveCulling = true;
     /** Ticks a freshly loaded chunk stays LOD-drawn while the game builds its real mesh. */
@@ -73,6 +79,9 @@ public final class LongviewConfig {
         detailPixels = Math.clamp(detailPixels, 1.0, 64.0);
         meshThreads = Math.clamp(meshThreads, 0, 32);
         meshMemoryMb = Math.clamp(meshMemoryMb, 0, 16384);
+        if (!"terrain".equals(pipelines) && !"block".equals(pipelines)) {
+            pipelines = "auto";
+        }
         handoffDelayTicks = Math.clamp(handoffDelayTicks, 0, 400);
         captureDelayTicks = Math.clamp(captureDelayTicks, 1, 400);
     }

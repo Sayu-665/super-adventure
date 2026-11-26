@@ -98,13 +98,16 @@ public final class ChunkTracker {
         int surfaceY = (packed & 4095) - 2048;
         double limit = radius * 16.0;
         if (SODIUM) {
-            // Sodium culls by true 3D distance to the nearest point of a section. Stay one chunk
-            // inside that so its rim is covered by both renderers rather than by neither.
-            double nx = Math.max(0, Math.max(cx * 16 - camX, camX - (cx * 16 + 16)));
-            double nz = Math.max(0, Math.max(cz * 16 - camZ, camZ - (cz * 16 + 16)));
-            double ny = Math.max(0, Math.abs(camY - surfaceY) - 16);
-            double edge = limit - 16;
-            return nx * nx + nz * nz + ny * ny < edge * edge;
+            // Sodium draws a section when the nearest point of its box, grown by one block, is
+            // inside a cylinder of the render distance around the camera. Mirror that, erring by
+            // half a block towards "not shown" so a chunk on the rim is drawn twice for a moment
+            // rather than not at all.
+            double nx = Math.max(0, Math.max(cx * 16 - 1 - camX, camX - (cx * 16 + 17)));
+            double nz = Math.max(0, Math.max(cz * 16 - 1 - camZ, camZ - (cz * 16 + 17)));
+            int sectionY = Math.floorDiv(surfaceY, 16) * 16;
+            double ny = Math.max(0, Math.max(sectionY - 1 - camY, camY - (sectionY + 17)));
+            double edge = limit - 0.5;
+            return nx * nx + nz * nz < edge * edge && ny < limit - 16;
         }
         // Vanilla drops sections further than the render distance above or below the camera.
         return Math.abs(camY - surfaceY) < limit - 16;

@@ -43,6 +43,13 @@ processResources {
     }
 }
 
+// Pass -Dlongview.test.* settings given to Gradle on to the game test client.
+afterEvaluate {
+    loom.runs.matching { it.name == 'clientGameTest' }.configureEach { run ->
+        System.properties.findAll { it.key.toString().startsWith('longview.test.') }.each { run.vmArg "-D${it.key}=${it.value}" }
+    }
+}
+
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
     withSourcesJar()
