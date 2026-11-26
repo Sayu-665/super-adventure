@@ -1,0 +1,115 @@
+package dev.longview.test;
+
+import dev.longview.client.LongviewClient;
+import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
+import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
+import net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave;
+import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * End-to-end check in a real client: explore an area with a normal render distance, then shrink
+ * the render distance and confirm the remembered terrain is still drawn, sharpens under zoom, and
+ * is back immediately after leaving and re-entering the world. Screenshots land in the run
+ * directory's {@code screenshots} folder for comparison by eye.
+ *
+ * <p>{@code -Dlongview.test.radius=N} sets how many 192-block steps are explored in each
+ * direction (default 2); {@code -Dlongview.test.oit=true} uses improved transparency.
+ */
+public class LongviewGameTest implements FabricClientGameTest {
+    private static final Logger LOGGER = LoggerFactory.getLogger("LongviewTest");
+    private static final int STEP = 192;
+
+    @Override
+    public void runTest(ClientGameTestContext context) {
+        int radius = Integer.getInteger("longview.test.radius", 2);
+        boolean oit = Boolean.getBoolean("longview.test.oit");
+        context.runOnClient(mc -> {
+            mc.options.renderDistance().set(8);
+            mc.options.fov().set(70);
+            mc.options.hideGui = true;
+            mc.options.improvedTransparency().set(oit);
+            LongviewClient.get().config().enabled = true;
+            LongviewClient.get().config().lodDistanceChunks = 128;
+        });
+        TestWorldSave save;
+        try (TestSingleplayerContext world = context.worldBuilder()
+                .setUseConsistentSettings(false)
+                .adjustSettings(settings -> {
+                    settings.setSeed("longview");
+                    settings.setGameMode(WorldCreationUiState.SelectedGameMode.CREATIVE);
+                    settings.setAllowCommands(true);
+                })
+                .create()) {
+            save = world.getWorldSave();
+            world.getServer().runCommand("gamemode spectator @a");
+            world.getServer().runCommand("time set noon");
+            world.getServer().runCommand("gamerule advance_time false");
+            world.getServer().runCommand("gamerule advance_weather false");
+
+            // Explore: visit a grid of spots so the client is sent a wide area once.
+            for (int gz = -radius; gz <= radius; gz++) {
+                for (int gx = -radius; gx <= radius; gx++) {
+                    world.getServer().runCommand("tp @a " + gx * STEP + " 200 " + gz * STEP + " -45 30");
+                    context.waitTicks(5);
+                    world.getConnection().waitForChunksDownload(20000);
+                    context.waitTicks(70);
+                }
+            }
+            log(context, "explored");
+
+            world.getServer().runCommand("tp @a 0 200 0 -45 22");
+            context.waitTicks(5);
+            world.getConnection().waitForChunksRender(false, 20000);
+            context.waitTicks(120);
+            log(context, "back at centre, rd 8");
+            context.takeScreenshot("1-rd8-with-lod");
+
+            context.runOnClient(mc -> LongviewClient.get().config().enabled = false);
+            context.waitTicks(10);
+            context.takeScreenshot("2-rd8-vanilla-only");
+
+            context.runOnClient(mc -> {
+                LongviewClient.get().config().enabled = true;
+                mc.options.renderDistance().set(2);
+            });
+            context.waitTicks(100);
+            world.getConnection().waitForChunksRender(false, 20000);
+            context.waitTicks(60);
+            log(context, "rd 2");
+            context.takeScreenshot("3-rd2-with-lod");
+
+            context.runOnClient(mc -> mc.options.fov().set(30));
+            context.waitTicks(100);
+            log(context, "rd 2, zoomed");
+            context.takeScreenshot("4-rd2-with-lod-zoom");
+            context.runOnClient(mc -> mc.options.fov().set(70));
+
+            // Low and level: the horizon view where seams and water artefacts would show.
+            world.getServer().runCommand("tp @a 0 110 0 -45 5");
+            context.waitTicks(100);
+            world.getConnection().waitForChunksRender(false, 20000);
+            context.waitTicks(60);
+            log(context, "low view");
+            context.takeScreenshot("5-rd2-low-view");
+        }
+
+        // Rejoin: everything must come back from disk without visiting anything again.
+        try (TestSingleplayerContext world = save.open()) {
+            context.waitTicks(40);
+            log(context, "2 s after rejoin");
+            context.takeScreenshot("6-rejoin-after-2s");
+            world.getConnection().waitForChunksRender(false, 20000);
+            context.waitTicks(100);
+            log(context, "rejoin settled");
+            context.takeScreenshot("7-rejoin-settled");
+        }
+        context.runOnClient(mc -> mc.options.hideGui = false);
+    }
+
+    private static void log(ClientGameTestContext context, String when) {
+        context.runOnClient(mc -> LOGGER.info("[{}] {}", when, LongviewClient.get().renderer().status()));
+    }
+}

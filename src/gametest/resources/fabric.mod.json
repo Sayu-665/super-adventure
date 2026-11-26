@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "longview-test",
+  "version": "1.0.0",
+  "name": "Longview client tests",
+  "environment": "client",
+  "entrypoints": {
+    "fabric-client-gametest": ["dev.longview.test.LongviewGameTest"]
+  },
+  "depends": {
+    "longview": "*"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "longview",
+  "version": "${version}",
+  "name": "Longview",
+  "description": "Level-of-detail terrain far beyond the render distance. Remembers every chunk you have seen, shows it instantly on join, and sharpens to full block detail wherever you zoom.",
+  "authors": ["Longview contributors"],
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.longview.client.LongviewClient"]
+  },
+  "mixins": [
+    {
+      "config": "longview.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

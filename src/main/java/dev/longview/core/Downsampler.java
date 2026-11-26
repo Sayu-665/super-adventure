@@ -1,0 +1,120 @@
+package dev.longview.core;
+
+/**
+ * Builds one quadrant of a parent tile from a child tile by merging 2x2x2 voxels into one.
+ *
+ * <p>The merge is surface preserving: for each of the four child columns the topmost meaningful
+ * voxel of the pair is taken, and the most common of those becomes the parent voxel. Solid voxels
+ * win over translucent ones, so terrain never develops holes when it gets coarser, and water
+ * stays water as long as it covers the whole footprint.
+ */
+public final class Downsampler {
+    private final VoxelKinds kinds;
+    private final int[][] cols = new int[4][];
+
+    public Downsampler(VoxelKinds kinds) {
+        this.kinds = kinds;
+    }
+
+    /**
+     * Returns {@code parent} with the 32x32 columns of {@code quadrant} rebuilt from {@code child}.
+     * The child must be exactly twice as tall as the parent.
+     */
+    public VoxelTile apply(VoxelTile parent, VoxelTile child, int quadrant) {
+        int childHeight = child.height();
+        if (childHeight != parent.height() * 2) {
+            throw new IllegalArgumentException("Child height " + childHeight + " does not match parent " + parent.height());
+        }
+        for (int i = 0; i < 4; i++) {
+            if (cols[i] == null || cols[i].length < childHeight) {
+                cols[i] = new int[childHeight];
+            }
+        }
+        int half = VoxelTile.SIZE / 2;
+        int x0 = (quadrant & 1) * half;
+        int z0 = (quadrant >> 1) * half;
+        return parent.withRegion(x0, z0, half, (out, x, z) -> {
+            int cx = (x - x0) * 2;
+            int cz = (z - z0) * 2;
+            boolean any = false;
+            for (int i = 0; i < 4; i++) {
+                int column = VoxelTile.column(cx + (i & 1), cz + (i >> 1));
+                any |= !child.isColumnEmpty(column);
+                child.expandColumn(column, cols[i], 0, 1);
+            }
+            out.beginColumn(child.biome(VoxelTile.column(cx, cz)));
+            if (any) {
+                for (int y = 0; y < childHeight; y += 2) {
+                    out.add(merge(y), 1);
+                }
+            }
+            out.endColumn();
+        });
+    }
+
+    private int merge(int y) {
+        // Fast path: all eight children identical (deep stone, open sky).
+        int first = cols[0][y];
+        boolean same = true;
+        for (int i = 0; i < 4 && same; i++) {
+            same = cols[i][y] == first && cols[i][y + 1] == first;
+        }
+        if (same && kinds.coarseId(Voxel.id(first)) == Voxel.id(first)) {
+            return first;
+        }
+
+        int best = 0;
+        int bestKind = VoxelKinds.EMPTY;
+        int bestCount = 0;
+        int openSky = 0;
+        int openBlock = 0;
+        int[] tops = new int[4];
+        for (int i = 0; i < 4; i++) {
+            int upper = cols[i][y + 1];
+            int lower = cols[i][y];
+            int ku = kinds.kind(Voxel.id(upper));
+            int kl = kinds.kind(Voxel.id(lower));
+            tops[i] = ku != VoxelKinds.EMPTY ? upper : kl != VoxelKinds.EMPTY ? lower : 0;
+            // Light of the parent comes from whatever is not solid: that is where faces look.
+            if (ku != VoxelKinds.SOLID) {
+                openSky = Math.max(openSky, Voxel.sky(upper));
+                openBlock = Math.max(openBlock, Voxel.block(upper));
+            }
+            if (kl != VoxelKinds.SOLID) {
+                openSky = Math.max(openSky, Voxel.sky(lower));
+                openBlock = Math.max(openBlock, Voxel.block(lower));
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            int id = Voxel.id(tops[i]);
+            if (id == 0) {
+                continue;
+            }
+            int kind = kinds.kind(id);
+            int count = 0;
+            for (int j = 0; j < 4; j++) {
+                if (Voxel.id(tops[j]) == id) {
+                    count++;
+                }
+            }
+            boolean better = kind == VoxelKinds.SOLID && bestKind != VoxelKinds.SOLID
+                    || kind == bestKind && count > bestCount
+                    || bestKind == VoxelKinds.EMPTY;
+            if (better) {
+                best = tops[i];
+                bestKind = kind;
+                bestCount = count;
+            }
+        }
+        if (bestKind == VoxelKinds.EMPTY) {
+            return Voxel.of(0, openSky, openBlock);
+        }
+        int id = kinds.coarseId(Voxel.id(best));
+        if (bestKind == VoxelKinds.SOLID) {
+            // Opaque blocks hold no light of their own (apart from emission); leaves and the like
+            // keep theirs, which is what faces between two such voxels are lit by.
+            return Voxel.of(id, Voxel.sky(best), Voxel.block(best));
+        }
+        return Voxel.of(id, openSky, Math.max(openBlock, Voxel.block(best)));
+    }
+}
